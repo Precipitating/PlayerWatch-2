@@ -18,6 +18,7 @@ import sys
 
 from database import VIDEO_CONFIG, ACTION_TYPES, VIDEO_TRANSITIONS
 
+IMPERSONATE_TARGETS = ["chrome131", "chrome133a", "chrome136", "chrome", "safari17_0"]
 
 def validate_whoscored_link(ctx: click.Context, param: click.Parameter, value: str) -> str:
     """
@@ -230,6 +231,21 @@ def calibrate_halves() -> None:
         VIDEO_CONFIG["first_half_offset" if i == 0 else "second_half_offset"] = offset
 
 
+def fetch_match_page(link: str) -> str | None:
+    for target in IMPERSONATE_TARGETS:
+        try:
+            page = curl_requests.get(link, impersonate=target, timeout=20)
+        except Exception as e:
+            print(f"{target}: request error ({e})")
+            continue
+
+        if page.status_code == 200 and "matchCentreData" in page.text:
+            print(f"Fetched OK using {target}")
+            return page.text
+
+        print(f"{target}: HTTP {page.status_code}")
+    return None
+
 def parse_site(link: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None]:
     """
     Use Beautiful Soup to web scrape WhoScored, which provides player's event data.
@@ -262,8 +278,7 @@ def parse_site(link: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]] |
     # driver = webdriver.Chrome()
     # driver.get(link)
 
-    page = curl_requests.get(link, impersonate="chrome")
-    print(page.status_code)
+    page = fetch_match_page(link)
     tree = html.fromstring(page.text)
     element = tree.xpath('//script[contains(text(), "matchCentreData")]')[0]
 
