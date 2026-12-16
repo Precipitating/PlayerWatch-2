@@ -4,19 +4,19 @@ import re
 import click
 import json
 import os
-import subprocess
+import tempfile
 from typing import Any
 import cv2
 import questionary
 from utility import file_picker
 import database
-import player
 from player import Player
+from prompts import configure_player
 import clipper
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
 
-from database import VIDEO_CONFIG, ACTION_TYPES, VIDEO_TRANSITIONS
+from database import VIDEO_CONFIG
 
 IMPERSONATE_TARGETS = ["chrome131", "chrome133a", "chrome136", "chrome", "safari17_0"]
 
@@ -134,6 +134,8 @@ def start_program(link: str) -> None :
     # Get match info via selenium
     click.secho("Loading site...", fg="green", bold = True)
     match_dict, match_info = parse_site(link)
+    if match_dict is None:
+        return
 
     # Choose players to create a compilation of
     initialize_player_class(match_dict)
@@ -279,16 +281,23 @@ def parse_site(link: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]] |
     # driver.get(link)
 
     page = fetch_match_page(link)
-    tree = html.fromstring(page.text)
-    element = tree.xpath('//script[contains(text(), "matchCentreData")]')[0]
-
-
-    if not element.text:
-        click.secho(message="Can't find matchCentreData from link", fg="red")
+    if page is None:
+        click.secho("Couldn't fetch the match page from WhoScored", fg="red")
         return None, None
 
+    tree = html.fromstring(page)
+    elements = tree.xpath('//script[contains(text(), "matchCentreData")]')
+
+    if not elements:
+        click.secho("Can't find matchCentreData from link", fg="red")
+        return None, None
+
+    element = elements[0]
+
     click.secho("Site loaded and looks correct, starting parse...", fg="green", bold=True)
-    match_dict = json.loads(element.text.split("matchCentreData: ")[1].split(",\r\n")[0])
+    # raw_decode stops at the end of the object, whatever the line endings are
+    raw = element.text.split("matchCentreData:", 1)[1].lstrip()
+    match_dict, _ = json.JSONDecoder().raw_decode(raw)
     match_event = match_dict['events']
     match_player_dict = match_dict["playerIdNameDictionary"]
 
@@ -315,46 +324,21 @@ def combine_videos(player: Player, output_file: str) -> None:
         print("No point combining this player, one half is missing. Potentially no actions in one half.")
         return
 
-    first = os.path.abspath(player.first_half_output).replace("\\", "/")
-    second = os.path.abspath(player.second_half_output).replace("\\", "/")
+    with tempfile.TemporaryDirectory() as work_dir:
+        list_path = os.path.join(work_dir, "halves.txt")
+        clipper.write_concat_list(list_path, [player.first_half_output, player.second_half_output])
 
-    concat_input = f"file '{first}'\nfile '{second}'\n"
+        args = ["-f", "concat", "-safe", "0", "-i", list_path]
+        if player.custom_audio is not None:
+            args += ["-stream_loop", "-1", "-i", player.custom_audio,
+                     "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                     "-map", "0:v", "-map", "1:a", "-shortest"]
+        else:
+            args += ["-c", "copy"]
 
-    if player.custom_audio is not None:
-        cmd = [
-            "ffmpeg",
-            "-f", "concat", "-safe", "0",
-            "-protocol_whitelist", "file,pipe",
-            "-i", "pipe:",
-            "-stream_loop", "-1", "-i", player.custom_audio,
-            "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "192k",
-            "-map", "0:v",
-            "-map", "1:a",
-            "-shortest",
-            "-y", output_file
-        ]
-    else:
-        cmd = [
-            "ffmpeg",
-            "-f", "concat", "-safe", "0",
-            "-protocol_whitelist", "file,pipe",
-            "-i", "pipe:",
-            "-c:v", "copy",
-            "-c:a", "copy",
-            "-y", output_file
-        ]
-
-    subprocess.run(
-        cmd,
-        input=concat_input.encode(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE
-    )
+        clipper.run_ffmpeg([*args, output_file], output_file)
 
     print(f"Combined to: {output_file}")
-
-
 
 def get_events(match_event: list[dict[str, Any]], players_list: dict[str,Player]):
     """
@@ -483,67 +467,28 @@ def get_events(match_event: list[dict[str, Any]], players_list: dict[str,Player]
 
 
 
-def start_clipping(player: Player, player_events: list[dict[str, Any]]) -> subprocess.Popen:
+def start_clipping(player: Player, player_events: list[dict[str, Any]]) -> None:
     """
-    Use ffmpeg to crop areas of a video according to the player's class timeline data and
-    combine them togeher to create a first half/second half clip
+    Create one half's compilation for a player
 
     Args:
         player (player): The player class (should have processed data already)
         player_events (list[dict[str, Any]]): The first/second half events of a specific player (inside player class)
     """
-
-    if not player_events:
-        print(f"{player.name} has no events in this half ")
-        return
-
     period = player_events[0]['period']
 
-    # Should be None or contain the windows path to the audio
-    audio_path = player.custom_audio
-
-    # Create output file & folder's path
-    output_folder = player.name
-    os.makedirs(output_folder, exist_ok=True)
-    output_file = os.path.join(output_folder, f"{VIDEO_CONFIG['match_id']}_{player.name}_{period}_comp.mp4")
-
-    # Get input video path depending on period
+    os.makedirs(player.name, exist_ok=True)
+    output_file = os.path.join(player.name, f"{VIDEO_CONFIG['match_id']}_{player.name}_{period}_comp.mp4")
     video_path = VIDEO_CONFIG["first_half_path"] if period == "FirstHalf" else VIDEO_CONFIG["second_half_path"]
 
-    # Create output path depending on period
-    setattr(player,"first_half_output" if period == "FirstHalf" else "second_half_output", output_file)
+    print(f"Started clipping: {output_file}")
+    if not clipper.render(player_events, video_path, output_file, player.chosen_transition, player.custom_audio):
+        print(f"{player.name}: no clips inside the video for {period}")
+        return
 
-    # Initialize clipper class and create the ffmpeg command list
-    ffmpeg_clipper = clipper.Clipper()
-
-    # Add offsets to the existing player timeline data and store it in segments
-    ffmpeg_clipper.add_offsets_to_segments(player_events= player_events)
-
-    # 1. Trim video segments
-    ffmpeg_clipper.trim_clips()
-
-    # 2. Transitions between segments (optional)
-    ffmpeg_clipper.apply_transitions(player)
-
-    # 3. Watermark overlay (optional)
-    ffmpeg_clipper.define_watermark(video_path)
-
-    # 4. Apply custom audio if selected else leave be
-    ffmpeg_clipper.apply_custom_audio(audio_path, video_path)
-
-    # 5. Watermark input (must be after audio input to keep correct index)
-    ffmpeg_clipper.apply_watermark()
-
-    # 6. Build final CMD
-    cmd = ffmpeg_clipper.build_final_cmd(output_file)
-
-
-    # Run the ffmpeg command to clip using segments data (seconds) and combine into one video
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(f"Started clipping: {output_file}\n")
-    print(f"Saved to: {output_file}\n")
-    return proc
-
+    attribute = "first_half_output" if period == "FirstHalf" else "second_half_output"
+    setattr(player, attribute, output_file)
+    print(f"Saved to: {output_file}")
 
 
 def initialize_player_class(match_dict: dict[str, str]):
@@ -574,25 +519,7 @@ def initialize_player_class(match_dict: dict[str, str]):
         print(f'Initializing player {name} with id {id}')
         new_player = Player(name, id)
 
-        # Select automatic end detection or fixed second offset after action occurs
-        new_player.auto_end_detection_option()
-
-        if new_player.manual_end:
-            # Extra seconds added onto auto end detection's selection OR after an action occurs (if selected fixed end offset option)
-            new_player.get_end_offset()
-
-
-        # Custom audio option
-        new_player.get_audio()
-
-        # User input to determine if we want a succcesful or unsuccesful action (or both)
-        new_player.choose_action_conclusion()
-
-        # Choose action filter if required
-        new_player.filter_events()
-
-        new_player.get_transition()
-
+        configure_player(new_player)
 
         # Store player to a dictionary
         VIDEO_CONFIG["players_list"][id] = new_player
@@ -607,20 +534,10 @@ def process_player(player: Player) -> None:
         player (player): The custom player class that holds the timeline data of their events
     """
 
-    procs = []
-    # Clip first and second half
-    if player.first_half_events:
-        p1 = start_clipping(player, player.first_half_events)
-        procs.append(p1)
-
-    if player.second_half_events:
-        p2 = start_clipping(player, player.second_half_events)
-        procs.append(p2)
-
-    for p in procs:
-        p.wait()
-        if p.returncode != 0:
-            print(f"FFmpeg failed with return code {p.returncode}")
+    # Halves run in turn; their cuts are spread across cores by clipper.CUT_POOL
+    for events in (player.first_half_events, player.second_half_events):
+        if events:
+            start_clipping(player, events)
 
     # Combine the clips into full video
     output_path = os.path.join(
@@ -642,5 +559,16 @@ def start_pipeline(match_info: list[dict[str, Any]]) -> None:
     get_events(match_info, players_list)
 
     num_threads = min(os.cpu_count() or 4, len(players_list))
+    failed = []
     with ThreadPoolExecutor(max_workers=num_threads) as executor:
-        executor.map(process_player, players_list.values())
+        futures = {executor.submit(process_player, p): p for p in players_list.values()}
+        for future in as_completed(futures):
+            name = futures[future].name
+            try:
+                future.result()
+            except Exception as e:
+                failed.append(name)
+                click.secho(f"\n{name} failed: {type(e).__name__}: {e}", fg="red")
+
+    if failed:
+        click.secho(f"Failed players: {', '.join(failed)}", fg="red", bold=True)

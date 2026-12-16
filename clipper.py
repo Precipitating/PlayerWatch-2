@@ -1,203 +1,185 @@
+"""
+Cuts each action into its own temp clip, then joins the clips.
+
+FFmpeg seeks straight to each action (-ss before -i), so only the footage that
+ends up in the compilation is decoded, and memory no longer grows with the
+length of the match.
+"""
+import json
+import os
 import random
 import subprocess
-import json
-from player import Player
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
 from database import VIDEO_TRANSITIONS, VIDEO_CONFIG
 
+CPU_COUNT = os.cpu_count() or 4
+THREADS_PER_JOB = 2
+# Most clips one xfade pass opens at once; memory grows with each open input
+XFADE_BATCH = 8
+# One pool shared by every player, so FFmpeg processes don't oversubscribe the CPU
+CUT_POOL = ThreadPoolExecutor(max_workers=max(1, CPU_COUNT // THREADS_PER_JOB))
 
-def get_video_size(path: str):
-    """
-    Get the size of the provided video file via path.
-    Used for scaling the watermark consistently.
-
-    Args:
-        path (str): Path to the video file.
-
-    Returns:
-        Width and Height of the video file.
-    """
-    result = subprocess.run([
-        "ffprobe", "-v", "quiet",
-        "-print_format", "json",
-        "-show_streams",
-        "-select_streams", "v:0",
-        path
-    ], capture_output=True, text=True)
-    s = json.loads(result.stdout)["streams"][0]
-    return int(s["width"]), int(s["height"])
+FFMPEG = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+VIDEO_CODEC = ["-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p"]
 
 
-class Clipper:
-    def __init__(self):
-        self.parts = []
-        self.segments = []
-        self.video_out = "[outv]"
-        self.inputs = []
-        self.mappings = []
-        self.has_transitions = False
-
-    def add_offsets_to_segments(self, player_events):
-        """
-        Apply offsets to the start of the timeframe for the chosen player events list.
-        Args:
-            player_events (list) : List of events for chosen player
-        """
-        for event in player_events:
-            start = max(0, event["start"] - VIDEO_CONFIG["start_offset"])
-            end = event["end"]
-            self.segments.append((start, end))
-        self.merge_segments()
-
-    def merge_segments(self):
-        """
-        Resolve overlapping timestamps in self.segments via merge
-        """
-        sorted_segs = sorted(self.segments, key=lambda x: x[0])
-        merged = [sorted_segs[0]]
-        for start, end in sorted_segs[1:]:
-            prev_start, prev_end = merged[-1]
-            if start <= prev_end:
-                merged[-1] = (prev_start, max(prev_end, end))
-            else:
-                merged.append((start, end))
-        self.segments = merged
-
-    # 1. Trim
-    def trim_clips(self):
-        """
-        Start applying ffmpeg trim commands using self.segments (player action timestamp)
-        At this stage, all timestamp offsets and merges should be done by now, and this is
-        the FINAL timestamp.
-        """
-        for i, (start, end) in enumerate(self.segments):
-            self.parts.append(f"[0:v]trim={start}:{end},setpts=PTS-STARTPTS[v{i}]")
-
-    # 2. Transitions
-    def apply_transitions(self, player: Player):
-        """
-        Apply transitions using xFade per player action.
-        Args:
-            player (Player): The player clas, used in this function to get user input for chosen transition
-        """
-        n = len(self.segments)
-        td = VIDEO_CONFIG["transition_time"]
-
-        if n == 0:
-            return
-
-        if n == 1:
-            self.parts.append(f"[v0]concat=n=1:v=1:a=0[outv]")
-            return
-
-        durations = [end - start for start, end in self.segments]
-
-        valid = all(d > td * 2 for d in durations)
-
-        if not valid or not player.chosen_transition:
-            concat_in = "".join(f"[v{i}]" for i in range(n))
-            self.parts.append(f"{concat_in}concat=n={n}:v=1:a=0[outv]")
-            return
-
-        self.has_transitions = True
-        td = VIDEO_CONFIG["transition_time"]
-        prev = "v0"
-        for i in range(1, n):
-            # This is the key formula from the SO post
-            offset = sum(durations[:i]) - (i * td)
-            offset = max(0, offset)
-
-            out_label = f"xf{i}" if i < n - 1 else "outv"
-            transition = (
-                player.chosen_transition
-                if player.chosen_transition != "random"
-                else random.choice([t for t in VIDEO_TRANSITIONS if t != "random"])
-            )
-            self.parts.append(
-                f"[{prev}][v{i}]xfade=transition={transition}"
-                f":duration={td}:offset={offset}[{out_label}]"
-            )
-            prev = f"xf{i}"
+def run_ffmpeg(args: list, label: str) -> None:
+    result = subprocess.run([*FFMPEG, *args], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        tail = "\n".join(result.stderr.decode(errors="replace").strip().splitlines()[-15:])
+        raise RuntimeError(f"FFmpeg failed for {label} (code {result.returncode}):\n{tail}")
 
 
-    # 3. Watermark filter
-    def define_watermark(self, video_path: str):
-        """
-        Define a watermark image via ffmpeg command on every video clip, on the bottom center with padding.
-        This also ensures a consistent scaling, ignoring the dimension size of the image.
-        Args:
-            video_path (str): The video path, to apply the watermark to.
-        """
-        watermark_path = VIDEO_CONFIG["watermark_path"]
-        if watermark_path:
-            vid_w, vid_h = get_video_size(video_path)
-            wm_ratio = 0.1
-            wm_padding = int(vid_h * 0.03)
-            wm_width = int(vid_w * wm_ratio)
+def probe_video(path: str) -> tuple[int, int, float]:
+    """Width, height and duration in seconds"""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-print_format", "json", "-show_streams",
+         "-show_format", "-select_streams", "v:0", path],
+        capture_output=True, text=True, check=True)
+    data = json.loads(result.stdout)
+    stream = data["streams"][0]
+    return int(stream["width"]), int(stream["height"]), float(data["format"]["duration"])
 
-            self.parts.append(
-                f"[2:v]scale={wm_width}:-1,format=yuva420p[wm_scaled];"
-                f"{self.video_out}[wm_scaled]overlay=(W-w)/2:(H-h-{wm_padding})[wmv]"
-            )
-            self.video_out = "[wmv]"
 
-    # 4. Audio
-    def apply_custom_audio(self, audio_path: str, video_path: str):
-        """
-        Apply custom, looping audio to each clip.
-        Args:
-            audio_path (str): The custom audio path.
-            video_path (str): The video path to apply custom audio to
-        """
-        n = len(self.segments)
+def write_concat_list(list_path: str, clips: list[str]) -> None:
+    with open(list_path, "w", encoding="utf-8") as f:
+        for clip in clips:
+            path = os.path.abspath(clip).replace("\\", "/")
+            # Names like N'Golo would otherwise end the quoted string early
+            path = path.replace("'", "'\\''")
+            f.write(f"file 'file:{path}'\n")
 
-        if audio_path:
-            self.inputs = ["-i", video_path, "-stream_loop", "-1", "-i", audio_path]
-            self.mappings = ["-map", self.video_out, "-map", "1:a", "-shortest"]
-            return
 
-        # Trim audio segments
-        for i, (start, end) in enumerate(self.segments):
-            self.parts.append(f"[0:a]atrim={start}:{end},asetpts=PTS-STARTPTS[a{i}]")
-
-        if self.has_transitions and n > 1:
-            # Crossfade audio to match video xfade
-            td = VIDEO_CONFIG["transition_time"]
-            prev = "a0"
-            for i in range(1, n):
-                out_label = f"ax{i}" if i < n - 1 else "outa"
-                self.parts.append(
-                    f"[{prev}][a{i}]acrossfade=d={td}[{out_label}]"
-                )
-                prev = f"ax{i}"
+def build_segments(player_events: list, duration: float) -> list[tuple[float, float]]:
+    """Apply the start offset, merge overlaps and drop anything past the end of the video"""
+    segments = []
+    for event in sorted(player_events, key=lambda e: e["start"]):
+        start = max(0, event["start"] - VIDEO_CONFIG["start_offset"])
+        end = min(event["end"], duration)
+        if end <= start:
+            continue
+        if segments and start <= segments[-1][1]:
+            segments[-1] = (segments[-1][0], max(segments[-1][1], end))
         else:
-            a_concat = "".join(f"[a{i}]" for i in range(n))
-            self.parts.append(f"{a_concat}concat=n={n}:v=0:a=1[outa]")
+            segments.append((start, end))
+    return segments
 
-        self.inputs = ["-i", video_path]
-        self.mappings = ["-map", self.video_out, "-map", "[outa]"]
 
-    # 5. Watermark input
-    def apply_watermark(self):
-        """
-        Apply the watermark image command
-        """
-        watermark_path = VIDEO_CONFIG["watermark_path"]
-        if watermark_path:
-            wm_index = len([x for x in self.inputs if x == "-i"])
-            self.inputs.extend(["-i", watermark_path])
-            self.parts = [p.replace("[2:v]", f"[{wm_index}:v]") for p in self.parts]
+def cut_segment(video_path, start, end, out_path, watermark, width, height, keep_audio):
+    args = ["-threads", str(THREADS_PER_JOB), "-ss", str(start), "-t", str(end - start), "-i", video_path]
+    if watermark:
+        padding = int(height * 0.03)
+        args += ["-i", watermark, "-filter_complex",
+                 f"[1:v]scale={int(width * 0.1)}:-1,format=yuva420p[wm];"
+                 f"[0:v][wm]overlay=(W-w)/2:H-h-{padding}[v]",
+                 "-map", "[v]"]
+    else:
+        args += ["-map", "0:v:0"]
+    if keep_audio:
+        # Uncompressed audio joins without clicks or drift; encoded once at the end
+        args += ["-map", "0:a:0", "-c:a", "pcm_s16le"]
+    args += [*VIDEO_CODEC, "-threads", str(THREADS_PER_JOB), out_path]
+    run_ffmpeg(args, f"{video_path} at {start}s")
 
-    # 6. Build
-    def build_final_cmd(self, output_file: str):
-        """
-        Return the final ffmpeg command, with all options correctly added.
-        Args: output_file (str): The output path for the video to be saved in.
-        """
-        return [
-            "ffmpeg", "-y", *self.inputs,
-            "-filter_complex", ";".join(self.parts),
-            *self.mappings,
-            "-pix_fmt", "yuv420p",
-            "-c:v", "libx264", "-crf", "23", "-c:a", "aac",
-            output_file
-        ]
+
+def join_plain(clips, output_file, audio_path, work_dir):
+    """Join without re-encoding the video"""
+    list_path = os.path.join(work_dir, "clips.txt")
+    write_concat_list(list_path, clips)
+    args = ["-f", "concat", "-safe", "0", "-i", list_path]
+    if audio_path:
+        args += ["-stream_loop", "-1", "-i", audio_path, "-map", "0:v", "-map", "1:a", "-shortest"]
+    args += ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", output_file]
+    run_ffmpeg(args, output_file)
+
+
+def join_with_transitions(clips, durations, transition, output_file, audio_path, work_dir, level=0):
+    """xfade has to re-encode, but only the short clips rather than the whole half"""
+    td = VIDEO_CONFIG["transition_time"]
+
+    if len(clips) > XFADE_BATCH:
+        # Join in batches into high quality intermediates, then join those
+        merged, merged_durations = [], []
+        for n, i in enumerate(range(0, len(clips), XFADE_BATCH)):
+            group, lengths = clips[i:i + XFADE_BATCH], durations[i:i + XFADE_BATCH]
+            if len(group) == 1:
+                merged.append(group[0])
+            else:
+                part = os.path.join(work_dir, f"batch{level}_{n}.mkv")
+                xfade_pass(group, lengths, transition, part, not audio_path,
+                           ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                            "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le"])
+                merged.append(part)
+            merged_durations.append(sum(lengths) - td * (len(lengths) - 1))
+        join_with_transitions(merged, merged_durations, transition, output_file,
+                              audio_path, work_dir, level + 1)
+        return
+
+    xfade_pass(clips, durations, transition, output_file, not audio_path,
+               [*VIDEO_CODEC, "-c:a", "aac", "-b:a", "192k"], audio_path)
+
+
+def xfade_pass(clips, durations, transition, output_file, clip_audio, codec, audio_path=None):
+    td = VIDEO_CONFIG["transition_time"]
+    args, parts = [], []
+    for clip in clips:
+        args += ["-threads", "1", "-i", clip]
+
+    video, audio, total = "0:v", "0:a", durations[0]
+    for i in range(1, len(clips)):
+        name = transition
+        if name == "random":
+            name = random.choice([t for t in VIDEO_TRANSITIONS if t != "random"])
+        parts.append(f"[{video}][{i}:v]xfade=transition={name}:duration={td}:offset={total - td}[v{i}]")
+        video = f"v{i}"
+        if clip_audio:
+            parts.append(f"[{audio}][{i}:a]acrossfade=d={td}[a{i}]")
+            audio = f"a{i}"
+        total += durations[i] - td
+
+    if audio_path:
+        args += ["-stream_loop", "-1", "-i", audio_path]
+        maps = ["-map", f"[{video}]", "-map", f"{len(clips)}:a", "-shortest"]
+    elif clip_audio:
+        maps = ["-map", f"[{video}]", "-map", f"[{audio}]"]
+    else:
+        maps = ["-map", f"[{video}]"]
+
+    args += ["-filter_complex", ";".join(parts), *maps, *codec, output_file]
+    run_ffmpeg(args, output_file)
+
+
+def render(player_events: list, video_path: str, output_file: str,
+           transition: str | None = None, audio_path: str | None = None) -> bool:
+    """Build one half's compilation. Returns False if there was nothing to cut."""
+    width, height, duration = probe_video(video_path)
+    segments = build_segments(player_events, duration)
+    if not segments:
+        return False
+
+    durations = [end - start for start, end in segments]
+    td = VIDEO_CONFIG["transition_time"]
+    use_transition = bool(transition) and len(segments) > 1 and all(d > td * 2 for d in durations)
+    watermark = VIDEO_CONFIG["watermark_path"]
+
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(output_file) or ".") as work_dir:
+        clips = [os.path.join(work_dir, f"{i:04d}.mkv") for i in range(len(segments))]
+        futures = [CUT_POOL.submit(cut_segment, video_path, start, end, clip,
+                                   watermark, width, height, not audio_path)
+                   for (start, end), clip in zip(segments, clips)]
+        try:
+            for future in futures:
+                future.result()
+        finally:
+            # Don't delete the folder while cuts are still writing into it
+            for future in futures:
+                if not future.cancel():
+                    future.exception()
+
+        if use_transition:
+            join_with_transitions(clips, durations, transition, output_file, audio_path, work_dir)
+        else:
+            join_plain(clips, output_file, audio_path, work_dir)
+    return True

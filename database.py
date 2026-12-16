@@ -1,7 +1,6 @@
 import sqlite3
 import json
 import os
-import questionary
 
 VIDEO_CONFIG =  {
     "timer_timestamp_minute": 20,
@@ -23,46 +22,45 @@ VIDEO_CONFIG =  {
 
 }
 
-ACTION_TYPES = [
-    questionary.Choice("-----------------General Player Events-----------------", disabled="-"),
-    "Aerial",
-    "BallRecovery",
-    "BallTouch",
-    "BlockedPass",
-    "Card",
-    "Challenge",
-    "Clearance",
-    "Dispossessed",
-    "Error",
-    "Foul",
-    "Interception",
-    "Pass",
-    "ShieldBallOpp",
-    "Tackle",
-    "TakeOn",
-    "CornerAwarded",
-    "Goal",
-    "MissedShots",
-    "OffsideGiven",
-    "OffsidePass",
-    "OffsideProvoked",
-    "SavedShot",
-
-    questionary.Choice("-----------------Goalkeeper-----------------", disabled="-"),
-    # Goalkeeper Only
-    "Claim",
-    "KeeperPickup",
-    "KeeperSweeper",
-    "PenaltyFaced",
-    "Punch",
-    "Save",
-    "Smother",
-
-    questionary.Choice("-----------------Match Events-----------------", disabled="-"),
-    # Admin / Match Events
-    "SubstitutionOff",
-    "SubstitutionOn",
-]
+ACTION_GROUPS = {
+    "General Player Events": [
+        "Aerial",
+        "BallRecovery",
+        "BallTouch",
+        "BlockedPass",
+        "Card",
+        "Challenge",
+        "Clearance",
+        "Dispossessed",
+        "Error",
+        "Foul",
+        "Interception",
+        "Pass",
+        "ShieldBallOpp",
+        "Tackle",
+        "TakeOn",
+        "CornerAwarded",
+        "Goal",
+        "MissedShots",
+        "OffsideGiven",
+        "OffsidePass",
+        "OffsideProvoked",
+        "SavedShot",
+    ],
+    "Goalkeeper": [
+        "Claim",
+        "KeeperPickup",
+        "KeeperSweeper",
+        "PenaltyFaced",
+        "Punch",
+        "Save",
+        "Smother",
+    ],
+    "Match Events": [
+        "SubstitutionOff",
+        "SubstitutionOn",
+    ],
+}
 
 VIDEO_TRANSITIONS = [
     "random",
@@ -201,9 +199,3 @@ def get_db_dict(match_id: str, row_name: str) -> dict | None:
 
 
     return json.loads(row[row_name])
-
-
-
-
-
-
