@@ -13,6 +13,7 @@ import database
 from player import Player
 from prompts import configure_player
 import clipper
+import action_analyser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
 
@@ -340,130 +341,47 @@ def combine_videos(player: Player, output_file: str) -> None:
 
     print(f"Combined to: {output_file}")
 
-def get_events(match_event: list[dict[str, Any]], players_list: dict[str,Player]):
+def get_events(match_event: list[dict[str, Any]], players_list: dict[str, Player]):
+    """Build individual action clips using WhoScored event timestamps.
+
+    Passes are extended to the next identifiable on-ball event so the clip
+    includes the ball reaching a teammate or being intercepted. Other actions
+    use their own event timestamp plus a small amount of post-action footage.
     """
-    The main processing function that goes through match_event (has all match events data) and stores its timestamps
-    if the event's player id key exists in player_list
+    # Rebuild from scratch so rerunning the pipeline cannot duplicate clips.
+    for player in players_list.values():
+        player.first_half_events.clear()
+        player.second_half_events.clear()
+        player.current_start = None
+        player.current_end = None
+        player.current_period = None
+        player.start_event_type = None
+        player.success = None
 
-    Args:
-        match_event (list[dict[str, Any]]): Events data, stores all events of every player in ascending order
-        players_list (dict[str, player]): Dictionary with the key of the player's id and a value of their player class
+    analysed = action_analyser.analyse_player_actions(match_event, players_list, VIDEO_CONFIG)
 
-    Note:
-        Player class must have a `current_period` attribute (initialized to None) to track
-        which period an open clip belongs to.
-    """
-
-    MAX_CLIP_DURATION = 10
-    MIN_CLIP_DURATION = 1
-
-    # If no events for a long time due to celebration or something, clamp it to 10 seconds.
-    def clamp_end(start: int, end: int):
-        duration = end - start
-        if duration > MAX_CLIP_DURATION:
-            return start + MAX_CLIP_DURATION
-        if duration < MIN_CLIP_DURATION:
-            return start + MIN_CLIP_DURATION
-        return end
-
-    # TRIM END
-    def save_event(playerClass: Player, end: int):
-        period = playerClass.current_period
-        offset_key = "first_half_offset" if period == "FirstHalf" else "second_half_offset"
-        start_offset = playerClass.current_start - VIDEO_CONFIG[offset_key]
-        end_offset = end - VIDEO_CONFIG[offset_key]
-
-        event_data = {
-            "start": start_offset,
-            "end":  clamp_end(start_offset, end_offset),
-            "type": playerClass.start_event_type,
-            "outcome": playerClass.success,
-            "period": period
-        }
-
-        if period == "FirstHalf":
-            playerClass.first_half_events.append(event_data)
-        elif period == "SecondHalf":
-            playerClass.second_half_events.append(event_data)
-
-        playerClass.current_start = None
-        playerClass.current_period = None
-        playerClass.start_event_type = None
-        playerClass.success = None
-
-    def close_all_clips(end: int, exclude_id: str = None):
-        for pid, pc in players_list.items():
-            if pid != exclude_id and pc.current_start is not None:
-                save_event(pc, end)
-
-    previous_period = None
-    last_total_seconds = 0
-
-    for event in match_event:
-        # Extract dictionary keys into variables for easier access
-        current_player_id = str(event.get("playerId", ""))
-        minute = event.get("minute", 0)
-        second = event.get("second", 0)
-        current_period = event.get("period", {}).get("displayName")
-        current_event_type = event.get("type", {}).get("displayName")
-        outcome = event.get("outcomeType", {}).get("displayName")
-
-        # current match time period (in seconds)
-        total_seconds = (minute * 60) + second if current_period == "FirstHalf" else ((minute - 45) * 60) + second
-
-        # Close all open clips on period transition so first-half clips
-        # don't bleed into the second half with mismatched timestamps/offsets
-        if previous_period is not None and current_period != previous_period:
-            close_all_clips(last_total_seconds)
-        previous_period = current_period
-        last_total_seconds = total_seconds
-
-        # No player on the event - close all open clips
-        if not current_player_id:
-            close_all_clips(total_seconds)
+    for player_id, events in analysed.items():
+        player = players_list.get(str(player_id))
+        if player is None:
             continue
 
-        matching_player = players_list.get(current_player_id)
+        for event_data in events:
+            period = event_data["period"]
+            offset_key = "first_half_offset" if period == "FirstHalf" else "second_half_offset"
+            calibration_offset = float(VIDEO_CONFIG.get(offset_key, 0) or 0)
 
-        if matching_player is not None:
-            should_process = True
+            # Convert match-relative event times into the corresponding video time.
+            # clipper.py applies the user's pre-action offset exactly once.
+            adjusted = {
+                **event_data,
+                "start": float(event_data["start"]) - calibration_offset,
+                "end": float(event_data["end"]) - calibration_offset,
+            }
 
-            # TARGET PLAYER FOUND
-            if should_process:
-                if matching_player.current_start is not None:
-                    # Player still on the ball - extend clip, update outcome
-                    matching_player.success = outcome
-                else:
-                    # Events filter
-                    if matching_player.filtered_events and (current_event_type not in matching_player.filtered_events):
-                        continue
-
-                    # Action conclusion filter
-                    if matching_player.action_conclusion and not matching_player.event_is_action_conclusion(outcome):
-                        continue
-
-                    # Start new clip (TRIM START)
-                    matching_player.current_start = total_seconds
-                    matching_player.current_period = current_period
-                    matching_player.start_event_type = current_event_type
-                    matching_player.success = outcome
-
-                    if matching_player.manual_end:
-                        save_event(matching_player, total_seconds + matching_player.end_offset)
-
-
-
-
-
-        # Close all other players' open clips (different player touched the ball)
-        close_all_clips(total_seconds, exclude_id=current_player_id)
-
-    # Close any remaining open clips
-    for _, playerClass in players_list.items():
-        if playerClass.current_start is not None:
-            save_event(playerClass, playerClass.current_start + MIN_CLIP_DURATION)
-
-
+            if period == "FirstHalf":
+                player.first_half_events.append(adjusted)
+            elif period == "SecondHalf":
+                player.second_half_events.append(adjusted)
 
 
 

@@ -13,6 +13,14 @@ VIDEO_CONFIG =  {
 
     "start_offset": None,
     "end_offset": None,
+    "post_action_padding": 0.5,
+    "goal_celebration_duration": 8.0,
+    "pass_fallback": 3.0,
+    "max_pass_extension": 5.0,
+    "shot_fallback": 2.0,
+    "max_shot_extension": 4.0,
+    "action_fallback": 1.0,
+    "max_action_extension": 2.5,
 
     "watermark_path": None,
 

@@ -17,7 +17,7 @@ from database import VIDEO_TRANSITIONS, VIDEO_CONFIG
 CPU_COUNT = os.cpu_count() or 4
 THREADS_PER_JOB = 2
 # Most clips one xfade pass opens at once; memory grows with each open input
-XFADE_BATCH = 8
+XFADE_BATCH = 4
 # One pool shared by every player, so FFmpeg processes don't oversubscribe the CPU
 CUT_POOL = ThreadPoolExecutor(max_workers=max(1, CPU_COUNT // THREADS_PER_JOB))
 
@@ -53,13 +53,26 @@ def write_concat_list(list_path: str, clips: list[str]) -> None:
 
 
 def build_segments(player_events: list, duration: float) -> list[tuple[float, float]]:
-    """Apply the start offset, merge overlaps and drop anything past the end of the video"""
+    """Apply pre-action padding, post-action padding and merge overlaps.
+
+    Event start/end values have already been adjusted for half-specific video
+    calibration by scrape_events.get_events().
+    """
     segments = []
+    pre_action_offset = float(VIDEO_CONFIG.get("start_offset") or 0)
+    post_action_padding = float(VIDEO_CONFIG.get("post_action_padding", 0.5) or 0)
+
     for event in sorted(player_events, key=lambda e: e["start"]):
-        start = max(0, event["start"] - VIDEO_CONFIG["start_offset"])
-        end = min(event["end"], duration)
+        start = max(0.0, float(event["start"]) - pre_action_offset)
+        # Goal events already end exactly GOAL_CELEBRATION_DURATION after the
+        # goal timestamp; do not add ordinary post-action padding on top.
+        padding = 0.0 if event.get("goal_celebration") else post_action_padding
+        end = min(float(event["end"]) + padding, duration)
         if end <= start:
             continue
+
+        # Keep the original behaviour of merging overlapping footage, avoiding
+        # repeated frames when two actions occur close together.
         if segments and start <= segments[-1][1]:
             segments[-1] = (segments[-1][0], max(segments[-1][1], end))
         else:
