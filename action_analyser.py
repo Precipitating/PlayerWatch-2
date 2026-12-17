@@ -223,6 +223,8 @@ def analyse_player_actions(
 
         kind = _event_type(event)
         outcome = _outcome(event)
+        if kind in {"SubstitutionOn", "SubstitutionOff"}:
+            continue
         if player.filtered_events and kind not in player.filtered_events:
             continue
         if player.action_conclusion and not player.event_is_action_conclusion(outcome):

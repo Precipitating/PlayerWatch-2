@@ -64,10 +64,6 @@ ACTION_GROUPS = {
         "Save",
         "Smother",
     ],
-    "Match Events": [
-        "SubstitutionOff",
-        "SubstitutionOn",
-    ],
 }
 
 VIDEO_TRANSITIONS = [

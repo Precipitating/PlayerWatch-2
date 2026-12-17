@@ -313,21 +313,30 @@ def parse_site(link: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]] |
 
 def combine_videos(player: Player, output_file: str) -> None:
     """
-    Use Ffmpeg to combine two clips together, mainly used for combining first half and second half clips.
+    Use Ffmpeg to join the first half and second half compilations.
     Args:
-        player (str): Player class
+        player (Player): Player class
         output_file (str): Path of the output video
     """
-    # Returns early if one file input is missing, this usually means the player has
+    # Returns early if one file input is missing, this usually means the player
     # only has actions in one half, meaning combination is unnecessary.
-
     if player.first_half_output is None or player.second_half_output is None:
         print("No point combining this player, one half is missing. Potentially no actions in one half.")
         return
 
     with tempfile.TemporaryDirectory() as work_dir:
+        # The halves can be built differently, so give both the same timescale
+        # and audio format first. Video is copied, so this is quick.
+        parts = []
+        for i, half in enumerate((player.first_half_output, player.second_half_output)):
+            part = os.path.join(work_dir, f"half{i}.mp4")
+            clipper.run_ffmpeg(["-i", half, "-c:v", "copy", "-video_track_timescale", "90000",
+                                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                                part], part)
+            parts.append(part)
+
         list_path = os.path.join(work_dir, "halves.txt")
-        clipper.write_concat_list(list_path, [player.first_half_output, player.second_half_output])
+        clipper.write_concat_list(list_path, parts)
 
         args = ["-f", "concat", "-safe", "0", "-i", list_path]
         if player.custom_audio is not None:
@@ -460,7 +469,7 @@ def process_player(player: Player) -> None:
     # Combine the clips into full video
     output_path = os.path.join(
         player.name,
-        f"{VIDEO_CONFIG["match_id"]}_{player.name}_full_comp.mp4"
+        f"{VIDEO_CONFIG['match_id']}_{player.name}_full_comp.mp4"
     )
     combine_videos(player, output_path)
 
